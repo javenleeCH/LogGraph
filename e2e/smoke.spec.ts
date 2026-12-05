@@ -2,7 +2,8 @@
  * E2E 冒烟：真渲染 + wasm 加载路径。
  *
  * 覆盖 jsdom 冒烟测不到的三件事：
- *   1. wasm 真加载（filter_wasm / cep_wasm 的 .wasm 响应 200 并被实例化），
+ *   1. wasm 真加载 + 真实例化（filter_wasm / cep_wasm 的 .wasm 响应 200 且
+ *      `application/wasm`，并且 WebAssembly.instantiate* 真的被调用），
  *      而不是静默回退到 JS 实现 —— 这是最容易悄悄降级、且单测看不见的路径；
  *   2. 时间线画布（Canvas 2D）真的画出东西（尺寸 > 0 且有非背景像素）；
  *   3. ReactFlow 节点画布真的装配出节点（模板一键建分组 + 连边）。
@@ -50,8 +51,33 @@ async function dropSampleLog(page: Page, name = 'sample.log'): Promise<void> {
 }
 
 test.describe('真渲染冒烟', () => {
-  test('首屏加载：无 console error，wasm 双引擎真加载', async ({ page }) => {
+  test('首屏加载：无 console error，wasm 双引擎真加载并实例化', async ({ page }) => {
     const errors = collectErrors(page);
+    const warnings: string[] = [];
+    page.on('console', (m) => {
+      if (m.type() === 'warning') warnings.push(m.text());
+    });
+
+    // 只断言「.wasm 被下载」还不够：二进制拿到但 init 抛错时，应用会静默回退 JS。
+    // 钩住浏览器 WebAssembly 的两个实例化入口，要求 glue 真的编译了 wasm 模块。
+    // 这是浏览器层探针，不往生产代码里加任何测试后门。
+    await page.addInitScript(() => {
+      const rec = { streaming: 0, bytes: 0 };
+      (window as any).__wasmInit = rec;
+      const WA = WebAssembly as any;
+      const origStreaming = WA.instantiateStreaming;
+      if (typeof origStreaming === 'function') {
+        WA.instantiateStreaming = function (...args: unknown[]) {
+          rec.streaming++;
+          return origStreaming.apply(WA, args);
+        };
+      }
+      const origInstantiate = WA.instantiate;
+      WA.instantiate = function (...args: unknown[]) {
+        rec.bytes++;
+        return origInstantiate.apply(WA, args);
+      };
+    });
 
     // 记录所有 .wasm 响应：必须真的取到二进制，而不是回退 JS。
     // ⚠️ 必须校验 content-type：vite 对不存在的路径会返回 200 text/html（SPA fallback），
@@ -85,6 +111,19 @@ test.describe('真渲染冒烟', () => {
     const names = realWasm().map((r) => r.url.split('/').pop());
     expect(names.some((n) => n?.includes('filter_wasm'))).toBe(true);
     expect(names.some((n) => n?.includes('cep_wasm'))).toBe(true);
+
+    // 两套 wasm glue 都必须真的实例化过（instantiateStreaming 或 fallback 到 instantiate）
+    const instantiated = await page.evaluate(() => (window as any).__wasmInit);
+    expect(
+      instantiated.streaming + instantiated.bytes,
+      'wasm 二进制下载了但没有被实例化（可能静默回退 JS）',
+    ).toBeGreaterThanOrEqual(2);
+
+    // 回退日志是 console.warn 而非 error，单靠 collectErrors 抓不到
+    expect(
+      warnings.filter((w) => /\[(regex-wasm|cep[^\]]*)\].*(失败|回退)/.test(w)),
+      'wasm 加载出现回退警告',
+    ).toEqual([]);
 
     // 加载失败会走 toast / 横幅 + cepEngineError；这里要求干净
     expect(errors, `页面出现 console error：\n${errors.join('\n')}`).toEqual([]);
