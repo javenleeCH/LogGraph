@@ -29,15 +29,17 @@ async function pollTail(): Promise<void> {
     const fs = await loadFs();
     for (const f of followable) {
       const path = f.path as string;
+      // 偏移键 = 文件唯一身份（桌面端即绝对路径），与 LogEvent.fileId 同源
+      const fileId = f.id;
       const stat = await fs.stat(path);
       if (typeof stat.size !== 'number') continue;
       const cur = useLogStore.getState().tail;
       if (!cur || !cur.enabled) return; // 轮询中被关闭
-      const offset = cur.offsets[path];
+      const offset = cur.offsets[fileId];
       if (offset === undefined) {
         // 首次见到该文件：以当前大小为起点 priming（从现在跟随），不回溯历史
         useLogStore.setState({
-          tail: { ...cur, offsets: { ...cur.offsets, [path]: stat.size } },
+          tail: { ...cur, offsets: { ...cur.offsets, [fileId]: stat.size } },
         });
         continue;
       }

@@ -14,8 +14,13 @@ export interface LogEvent {
   level?: string;
   /** 时间戳之后的正文部分 */
   message: string;
-  /** 来源文件名（多文件合并时标记出处） */
+  /** 来源文件名（多文件合并时标记出处；用户可见，也用于 `file == '...'` 表达式） */
   sourceFile?: string;
+  /**
+   * 来源文件的唯一身份（内部键，不展示）：桌面端 = 绝对路径，浏览器拖入 = `name:<文件名>[#n]`。
+   * 与 TailState.offsets 的键同源；启用/失效、tail 追加都按它匹配，避免同名文件串台。
+   */
+  fileId?: string;
 }
 
 /** 用户定义的过滤器 */

@@ -288,11 +288,13 @@ function mergeParsedInputs(files: { name: string; parse: FullParseResult }[]): M
     for (const l of result.rawLines) allRawLines.push(l);
 
     // 把该文件 events 的 id 重编为全局行号，并标记 sourceFile
+    // 目录模式：相对路径在本目录内唯一，直接兼作 fileId（显示名与身份一致）
     for (const ev of result.events) {
       allEvents.push({
         ...ev,
         id: baseId + ev.id,
         sourceFile: name,
+        fileId: name,
       });
     }
   }

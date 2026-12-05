@@ -419,7 +419,7 @@ export function FileTreePanel() {
               <input
                 type="checkbox"
                 checked={f.enabled}
-                onChange={() => toggleSessionFile(f.name)}
+                onChange={() => toggleSessionFile(f.id)}
                 onClick={(e) => e.stopPropagation()}
                 title="启用 / 失效该文件"
               />

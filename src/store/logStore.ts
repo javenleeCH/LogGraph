@@ -184,29 +184,63 @@ function baseNameOf(p: string): string {
 }
 
 /**
- * tail 追加事件的来源标记 —— 必须与初始加载写入的 `sourceFile` 完全一致。
+ * 文件唯一身份：SessionFile.id / LogEvent.fileId / TailState.offsets 的键三者同源。
+ *
+ * - 桌面端直接用绝对路径：tail 字节偏移本来就按 path 记，天然对齐；
+ * - 浏览器拖入（path=null，也不会有 tail）用 `name:<文件名>` + 去重序号，
+ *   绝不把 basename 当身份（异目录同名会撞车）。
+ *
+ * `sourceFile` 仍保留用户可见名（目录模式=相对路径，standalone=文件名），供显示、
+ * 导出与 `file == '...'` 表达式使用 —— 身份与显示名刻意解耦，避免改身份破坏用户规则。
+ */
+function makeFileId(path: string | null, name: string, taken: Set<string>): string {
+  if (path) return path;
+  const base = `name:${name}`;
+  let id = base;
+  let n = 2;
+  while (taken.has(id)) id = `${base}#${n++}`;
+  return id;
+}
+
+/** 兼容没有 fileId 的旧事件：按显示名映射到当前会话身份 */
+function eventFileId(e: LogEvent, nameToId: Map<string, string>): string {
+  return e.fileId ?? nameToId.get(e.sourceFile ?? '') ?? e.sourceFile ?? '';
+}
+
+/** 启用过滤用的身份集合（只认 id，不再用显示名当键） */
+function enabledIdsOf(files: SessionFile[]): { ids: Set<string>; nameToId: Map<string, string> } {
+  return {
+    ids: new Set(files.filter((f) => f.enabled).map((f) => f.id)),
+    nameToId: new Map(files.map((f) => [f.name, f.id])),
+  };
+}
+
+/**
+ * tail 追加事件的来源 —— 必须与初始加载写入的 `sourceFile` / `fileId` 完全一致。
  *
  * 目录模式下 `sourceFile` 是**相对路径**（如 `archive/2024-01.log`），而 tail 传入的是
  * 绝对路径。若直接 `baseNameOf(path)` 会丢掉目录前缀，导致：
- *   - 勾选过滤 `enabledNames.has(e.sourceFile)` 匹配不上 ⇒ tail 新增行被整批丢弃；
+ *   - 启用过滤按 id 匹配不上 ⇒ tail 新增行被整批丢弃；
  *   - 节点条件表达式 `file == 'archive/2024-01.log'` 对 tail 事件失效；
  *   - 同名不同子目录（a/app.log、b/app.log）的 tail 事件会互相串台；
  *   - 显示从 `archive/2024-01.log#45` 退化成 `2024-01.log#45`。
- * 故优先按会话登记的 path→name 映射取名，未登记（浏览器拖入等）才回退 basename。
+ * 故优先按会话登记的 path→{id,name} 映射取值，未登记（浏览器拖入等）才回退。
  */
-function tailSourceName(files: SessionFile[], path: string): string {
+function tailSourceIdentity(files: SessionFile[], path: string): { id: string; name: string } {
   const exact = files.find((f) => f.path === path);
-  if (exact) return exact.name;
   // Windows 路径大小写不敏感 + 分隔符差异兜底
   const norm = path.replace(/\\/g, '/').toLowerCase();
-  const ci = files.find(
-    (f) => f.path !== null && f.path.replace(/\\/g, '/').toLowerCase() === norm,
-  );
-  return ci ? ci.name : baseNameOf(path);
+  const f =
+    exact ??
+    files.find((x) => x.path !== null && x.path.replace(/\\/g, '/').toLowerCase() === norm);
+  return f ? { id: f.id, name: f.name } : { id: path, name: baseNameOf(path) };
 }
 
 /** 独立会话中的单个日志文件（enabled 控制是否参与分析） */
 interface SessionFile {
+  /** 唯一身份；桌面端 = 绝对路径（与 tail offsets 键一致），浏览器拖入 = name:<文件名>[#n] */
+  id: string;
+  /** 用户可见名（也写入 LogEvent.sourceFile）：目录模式为相对路径，standalone 为文件名 */
   name: string;
   size: number;
   /** Tauri 绝对路径（右键「打开所在目录/加载目录」用；浏览器拖入为 null） */
@@ -218,7 +252,8 @@ interface SessionFile {
 export interface TailState {
   /** 是否正在轮询 */
   enabled: boolean;
-  /** path → 该文件「已反映到 events 的字节偏移」（下次从该处续读） */
+  /** 文件唯一身份（桌面端=绝对路径）→ 该文件「已反映到 events 的字节偏移」（下次从该处续读）。
+   *  与 LogEvent.fileId / SessionFile.id 同源，禁止改成 basename：异目录同名会串台。 */
   offsets: Record<string, number>;
   /** 本次开启累计新增事件数（UI 显示「N 新行」） */
   newCount: number;
@@ -487,7 +522,8 @@ interface LogState {
   ) => Promise<'appended' | 'replaced' | 'duplicate'>;
   /** 勾选切换会话内某文件的启用状态：失效文件的事件从分析中剔除，
    *  重新勾选恢复（时间窗尽量保持，CEP 结果同步重算） */
-  toggleSessionFile: (name: string) => void;
+  /** 按唯一身份 id（非显示名）启用/失效会话文件：同名不同路径可精确区分 */
+  toggleSessionFile: (id: string) => void;
 
   // --- 实时 tail（C） ---
   /** 跟随配置；null=当前会话不支持实时跟随（无路径文件 / dbMode / 尚未初始化） */
@@ -1865,7 +1901,12 @@ export const useLogStore = create<LogState>((set, get) => ({
     }
     if (sameDir) {
       // 追加：基于会话全量事件合并（禁用文件的事件也在全量里），
-      // 全局行号重编 + sourceFile 标记 + 按 ts 全局排序（与目录合并规则一致）
+      // 全局行号重编 + sourceFile(显示名)/fileId(唯一身份) + 按 ts 全局排序
+      const fileId = makeFileId(
+        loaded.path ?? null,
+        loaded.name,
+        new Set(state.sessionFiles.map((f) => f.id)),
+      );
       const baseId = state.rawLines.length;
       const mergedEvents = [
         ...state.sessionEvents,
@@ -1873,19 +1914,18 @@ export const useLogStore = create<LogState>((set, get) => ({
           ...e,
           id: baseId + e.id,
           sourceFile: loaded.name,
+          fileId,
         })),
       ].sort((a, b) => a.ts - b.ts);
       const meta = state.meta;
       const nextFiles: SessionFile[] = [
         ...state.sessionFiles,
-        { name: loaded.name, size: loaded.size, path: loaded.path ?? null, enabled: true },
+        { id: fileId, name: loaded.name, size: loaded.size, path: loaded.path ?? null, enabled: true },
       ];
-      const enabledNames = new Set(
-        nextFiles.filter((f) => f.enabled).map((f) => f.name),
-      );
+      const { ids, nameToId } = enabledIdsOf(nextFiles);
       const prevTail = get().tail;
       get().setLog(
-        mergedEvents.filter((e) => enabledNames.has(e.sourceFile ?? '')),
+        mergedEvents.filter((e) => ids.has(eventFileId(e, nameToId))),
         [...state.rawLines, ...result.rawLines],
         {
           fileName: `${baseNameOf(state.sessionDirPath ?? loaded.name)} (${nextFiles.length} 文件)`,
@@ -1895,9 +1935,10 @@ export const useLogStore = create<LogState>((set, get) => ({
           timestampFormatId: meta?.timestampFormatId ?? result.timestampFormatId,
         },
       );
-      // 多文件：保留已有文件的已反映偏移，新增文件以其 parse-time size 为偏移
+      // 多文件：保留已有文件的已反映偏移，新增文件以其 parse-time size 为偏移。
+      // offsets 的键就是 fileId（桌面端即 path），与事件的 fileId 同源。
       const offsets: Record<string, number> = { ...(prevTail?.offsets ?? {}) };
-      if (loaded.path) offsets[loaded.path] = loaded.size;
+      if (loaded.path) offsets[fileId] = loaded.size;
       set({
         sessionFiles: nextFiles,
         sessionEvents: mergedEvents,
@@ -1907,10 +1948,10 @@ export const useLogStore = create<LogState>((set, get) => ({
       });
       return 'appended';
     }
-    // 新开独立会话：清上一会话配置后载入（事件直接标记 sourceFile，
-    // 供后续按文件启用/禁用过滤）
+    // 新开独立会话：清上一会话配置后载入（事件同时标记显示名与唯一身份）
     await get().startStandaloneSession();
-    const events = result.events.map((e) => ({ ...e, sourceFile: loaded.name }));
+    const fileId = makeFileId(loaded.path ?? null, loaded.name, new Set());
+    const events = result.events.map((e) => ({ ...e, sourceFile: loaded.name, fileId }));
     get().setLog(events, result.rawLines, {
       fileName: loaded.name,
       fileSize: loaded.size,
@@ -1919,34 +1960,33 @@ export const useLogStore = create<LogState>((set, get) => ({
       timestampFormatId: result.timestampFormatId,
     });
     set({
-      sessionFiles: [{ name: loaded.name, size: loaded.size, path: loaded.path ?? null, enabled: true }],
+      sessionFiles: [{ id: fileId, name: loaded.name, size: loaded.size, path: loaded.path ?? null, enabled: true }],
       sessionDirPath: dirPath,
       sessionEvents: events,
-      // 单文件 standalone：配置实时跟随（默认关闭，由工具栏开关启用）
+      // 单文件 standalone：配置实时跟随（默认关闭，由工具栏开关启用）。
+      // offsets 键 = fileId，watcher 按同一键续读。
       tail: loaded.path
-        ? { enabled: false, offsets: { [loaded.path]: loaded.size }, newCount: 0 }
+        ? { enabled: false, offsets: { [fileId]: loaded.size }, newCount: 0 }
         : null,
     });
     return 'replaced';
   },
 
-  toggleSessionFile: (name) => {
+  toggleSessionFile: (id) => {
     const state = get();
-    const target = state.sessionFiles.find((f) => f.name === name);
+    const target = state.sessionFiles.find((f) => f.id === id);
     if (!target || !state.meta) return;
     const nextFiles = state.sessionFiles.map((f) =>
-      f.name === name ? { ...f, enabled: !f.enabled } : f,
+      f.id === id ? { ...f, enabled: !f.enabled } : f,
     );
-    const enabledNames = new Set(
-      nextFiles.filter((f) => f.enabled).map((f) => f.name),
-    );
+    const { ids, nameToId } = enabledIdsOf(nextFiles);
     const prevView = state.viewRange;
     // 切换启用态不重读文件（复用已解析事件）→ 保留各文件「已反映偏移」，
     // 否则 setLog 清空 tail 会让跟随无中生有地重读已解析区间。
     const prevTail = state.tail;
     // 用启用过滤后的事件重建（rawLines 保留全量：事件 id 按行号寻址上下文）
     get().setLog(
-      state.sessionEvents.filter((e) => enabledNames.has(e.sourceFile ?? '')),
+      state.sessionEvents.filter((e) => ids.has(eventFileId(e, nameToId))),
       state.rawLines,
       state.meta,
     );
@@ -1981,10 +2021,16 @@ export const useLogStore = create<LogState>((set, get) => ({
     const state = get();
     const t = state.tail;
     if (!t) return;
-    const name = tailSourceName(state.sessionFiles, path);
+    const { id: fileId, name } = tailSourceIdentity(state.sessionFiles, path);
     const oldRawLen = state.rawLines.length;
-    // 段内事件 id 是段首行号 → 重基为全局 rawLines 行号；sourceFile 标记来源文件
-    const rebased = events.map((e) => ({ ...e, id: oldRawLen + e.id, sourceFile: name }));
+    // 段内事件 id 是段首行号 → 重基为全局 rawLines 行号；
+    // sourceFile = 用户可见名，fileId = 与 offsets 键同源的唯一身份
+    const rebased = events.map((e) => ({
+      ...e,
+      id: oldRawLen + e.id,
+      sourceFile: name,
+      fileId,
+    }));
     // 全局 events 按 ts 升序；两段各自已排序 → 稳定合并（不破坏 ts 不变式）
     // 纯追加（新段不早于尾部）时走拼接快路径，并据此启用 filter 增量（见下）
     const pure = isPureAppend(state.events, rebased);
@@ -2000,7 +2046,7 @@ export const useLogStore = create<LogState>((set, get) => ({
             skipped: meta.skipped + skipped,
           }
         : meta,
-      tail: { ...t, offsets: { ...t.offsets, [path]: newOffset }, newCount: t.newCount + rebased.length },
+      tail: { ...t, offsets: { ...t.offsets, [fileId]: newOffset }, newCount: t.newCount + rebased.length },
       correlatedEventIds: state.correlatedEventIds,
     });
     // 纯追加 + 有过滤器：filter 命中集走增量（O(Δ)）而非全量重扫（O(N) 每 tick）。

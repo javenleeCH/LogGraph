@@ -201,7 +201,7 @@ describe('tail 来源标记与初始加载一致（sourceFile 身份）', () => 
       fileName: 'dir (2 文件)', fileSize: 0, totalLines: 1, skipped: 0, timestampFormatId: null,
     });
     useLogStore.setState({
-      sessionFiles: files.map((f) => ({ ...f, size: 10, enabled: true })),
+      sessionFiles: files.map((f) => ({ ...f, id: f.path, size: 10, enabled: true })),
       sessionEvents: events0,
       tail: { enabled: true, offsets: {}, newCount: 0 },
     });
@@ -247,6 +247,77 @@ describe('tail 来源标记与初始加载一致（sourceFile 身份）', () => 
     store.appendTailEvents('/elsewhere/other.log', [EV(0, 300, 'x')], ['x'], 300, 0);
 
     expect(tailSourceFiles()).toContain('other.log');
+  });
+});
+
+describe('唯一文件身份：id 与 tail offsets 同源，显示名保持不变', () => {
+  /** 同名但来自不同根目录：显示名相同，身份必须不同（旧实现按 name 当键会串台） */
+  function seedSameName() {
+    const store = useLogStore.getState();
+    store.setLog([EV(0, 100, 'a')], ['a'], {
+      fileName: 'dir (2 文件)', fileSize: 0, totalLines: 1, skipped: 0, timestampFormatId: null,
+    });
+    const files = [
+      { id: '/root/a/app.log', name: 'app.log', path: '/root/a/app.log', size: 10, enabled: true },
+      { id: '/root/b/app.log', name: 'app.log', path: '/root/b/app.log', size: 10, enabled: true },
+    ];
+    useLogStore.setState({
+      sessionFiles: files,
+      sessionEvents: [],
+      tail: { enabled: true, offsets: {}, newCount: 0 },
+    });
+    return store;
+  }
+
+  it('同名不同根：id 唯一，tail 事件按 id 归属且 sourceFile 仍是用户可见名', () => {
+    const store = seedSameName();
+    const files = useLogStore.getState().sessionFiles;
+    expect(new Set(files.map((f: any) => f.id)).size).toBe(2);
+    expect(files.every((f: any) => f.name === 'app.log')).toBe(true);
+
+    store.appendTailEvents('/root/b/app.log', [EV(0, 300, 'x')], ['x'], 300, 0);
+    const ev = useLogStore.getState().events.find((e: any) => e.ts === 300);
+    expect(ev.sourceFile).toBe('app.log'); // 显示名不变：file 表达式/导出不受影响
+    expect(ev.fileId).toBe('/root/b/app.log'); // 身份精确指向 b
+  });
+
+  it('tail offsets 的键 === 事件 fileId === sessionFiles[].id', () => {
+    const store = seedSameName();
+    store.appendTailEvents('/root/a/app.log', [EV(0, 300, 'x')], ['x'], 777, 0);
+
+    const s = useLogStore.getState();
+    expect(s.tail.offsets['/root/a/app.log']).toBe(777);
+    expect(s.tail.offsets['/root/b/app.log']).toBeUndefined();
+    expect(s.events.find((e: any) => e.ts === 300)!.fileId).toBe('/root/a/app.log');
+    expect(Object.keys(s.tail.offsets)).toEqual(s.sessionFiles.map((f: any) => f.id).filter((id: string) => id === '/root/a/app.log'));
+  });
+
+  it('按 id 启用/失效：同名文件互不牵连', () => {
+    const store = seedSameName();
+    const evs = [
+      { ...EV(0, 100, 'a'), sourceFile: 'app.log', fileId: '/root/a/app.log' },
+      { ...EV(1, 200, 'b'), sourceFile: 'app.log', fileId: '/root/b/app.log' },
+    ];
+    useLogStore.setState({ sessionEvents: evs, events: evs, rawLines: ['a', 'b'] });
+
+    store.toggleSessionFile('/root/a/app.log');
+    const s = useLogStore.getState();
+    expect(s.sessionFiles.find((f: any) => f.id === '/root/a/app.log')!.enabled).toBe(false);
+    expect(s.sessionFiles.find((f: any) => f.id === '/root/b/app.log')!.enabled).toBe(true);
+    expect(s.events.map((e: any) => e.fileId)).toEqual(['/root/b/app.log']);
+  });
+
+  it('浏览器拖入（无路径）：id 用 name: 前缀，不拿 basename 当身份', async () => {
+    const store = useLogStore.getState();
+    await store.ingestSingleFile(
+      { name: 'app.log', size: 10, text: 'a' },
+      { events: [EV(0, 100, 'a')], rawLines: ['a'], totalLines: 1, skipped: 0, timestampFormatId: null } as any,
+    );
+    const s = useLogStore.getState();
+    expect(s.sessionFiles[0].id).toBe('name:app.log');
+    expect(s.sessionFiles[0].name).toBe('app.log');
+    expect(s.events[0].fileId).toBe('name:app.log');
+    expect(s.tail).toBeNull(); // 无路径 ⇒ 不跟随，也不该有 offsets
   });
 });
 
