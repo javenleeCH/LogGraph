@@ -42,6 +42,11 @@ perf-data/
 _t/
 coverage/
 
+# Windows 保留名残留（早期 `> nul` 重定向误建，0 字节、未跟踪）。
+# 物理删除受限：回收站式安全删除对 NUL 设备名失败，改名也被系统拒绝；
+# 锚定忽略以免污染 git status。需要物理清除时用 `cmd /c del "\\?\D:\...\nul"`。
+/nul
+
 # Playwright E2E 产物（截图 / trace / 报告）
 test-results/
 playwright-report/
