@@ -183,6 +183,28 @@ function baseNameOf(p: string): string {
   return i < 0 ? norm : norm.slice(i + 1);
 }
 
+/**
+ * tail 追加事件的来源标记 —— 必须与初始加载写入的 `sourceFile` 完全一致。
+ *
+ * 目录模式下 `sourceFile` 是**相对路径**（如 `archive/2024-01.log`），而 tail 传入的是
+ * 绝对路径。若直接 `baseNameOf(path)` 会丢掉目录前缀，导致：
+ *   - 勾选过滤 `enabledNames.has(e.sourceFile)` 匹配不上 ⇒ tail 新增行被整批丢弃；
+ *   - 节点条件表达式 `file == 'archive/2024-01.log'` 对 tail 事件失效；
+ *   - 同名不同子目录（a/app.log、b/app.log）的 tail 事件会互相串台；
+ *   - 显示从 `archive/2024-01.log#45` 退化成 `2024-01.log#45`。
+ * 故优先按会话登记的 path→name 映射取名，未登记（浏览器拖入等）才回退 basename。
+ */
+function tailSourceName(files: SessionFile[], path: string): string {
+  const exact = files.find((f) => f.path === path);
+  if (exact) return exact.name;
+  // Windows 路径大小写不敏感 + 分隔符差异兜底
+  const norm = path.replace(/\\/g, '/').toLowerCase();
+  const ci = files.find(
+    (f) => f.path !== null && f.path.replace(/\\/g, '/').toLowerCase() === norm,
+  );
+  return ci ? ci.name : baseNameOf(path);
+}
+
 /** 独立会话中的单个日志文件（enabled 控制是否参与分析） */
 interface SessionFile {
   name: string;
@@ -1959,7 +1981,7 @@ export const useLogStore = create<LogState>((set, get) => ({
     const state = get();
     const t = state.tail;
     if (!t) return;
-    const name = baseNameOf(path);
+    const name = tailSourceName(state.sessionFiles, path);
     const oldRawLen = state.rawLines.length;
     // 段内事件 id 是段首行号 → 重基为全局 rawLines 行号；sourceFile 标记来源文件
     const rebased = events.map((e) => ({ ...e, id: oldRawLen + e.id, sourceFile: name }));

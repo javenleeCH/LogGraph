@@ -192,6 +192,107 @@ describe('实时 tail 增量等价性（store 层路由）', () => {
   });
 });
 
+describe('tail 来源标记与初始加载一致（sourceFile 身份）', () => {
+  /** 目录模式会话：sourceFile 用相对路径，tail 传入绝对路径 */
+  function seedDirSession(files: { name: string; path: string }[]) {
+    const store = useLogStore.getState();
+    const events0 = [EV(0, 100, 'a')];
+    store.setLog(events0, ['a'], {
+      fileName: 'dir (2 文件)', fileSize: 0, totalLines: 1, skipped: 0, timestampFormatId: null,
+    });
+    useLogStore.setState({
+      sessionFiles: files.map((f) => ({ ...f, size: 10, enabled: true })),
+      sessionEvents: events0,
+      tail: { enabled: true, offsets: {}, newCount: 0 },
+    });
+    return store;
+  }
+
+  const tailSourceFiles = () =>
+    useLogStore.getState().events.map((e: any) => e.sourceFile);
+
+  it('子目录文件：tail 事件保留相对路径，不退化成 basename', () => {
+    const store = seedDirSession([
+      { name: 'archive/2024-01.log', path: '/root/archive/2024-01.log' },
+    ]);
+    store.appendTailEvents('/root/archive/2024-01.log', [EV(0, 300, 'x')], ['x'], 300, 0);
+
+    // 若退化成 basename（'2024-01.log'），勾选过滤 enabledNames 匹配不上 ⇒ 新增行被整批丢弃
+    expect(tailSourceFiles()).toContain('archive/2024-01.log');
+    expect(tailSourceFiles()).not.toContain('2024-01.log');
+  });
+
+  it('同名不同子目录：各归各的，不串台', () => {
+    const store = seedDirSession([
+      { name: 'a/app.log', path: '/root/a/app.log' },
+      { name: 'b/app.log', path: '/root/b/app.log' },
+    ]);
+    store.appendTailEvents('/root/b/app.log', [EV(0, 300, 'x')], ['x'], 300, 0);
+
+    const tailEv = useLogStore.getState().events.find((e: any) => e.ts === 300);
+    expect(tailEv.sourceFile).toBe('b/app.log');
+  });
+
+  it('Windows 分隔符 + 大小写差异：仍按会话登记名匹配', () => {
+    const store = seedDirSession([
+      { name: 'archive/app.log', path: 'D:\\root\\archive\\app.log' },
+    ]);
+    store.appendTailEvents('d:/root/archive/app.log', [EV(0, 300, 'x')], ['x'], 300, 0);
+
+    expect(tailSourceFiles()).toContain('archive/app.log');
+  });
+
+  it('未登记路径（浏览器拖入等）：回退 basename，不抛错', () => {
+    const store = seedDirSession([{ name: 'a/app.log', path: '/root/a/app.log' }]);
+    store.appendTailEvents('/elsewhere/other.log', [EV(0, 300, 'x')], ['x'], 300, 0);
+
+    expect(tailSourceFiles()).toContain('other.log');
+  });
+});
+
+describe('tail 不得回退全量重扫（性能门禁·行为断言）', () => {
+  /**
+   * `src/perf/tailScaling.test.ts` 的计时红线只能证明「appendMatches 自身没退化」，
+   * 证明不了「调用方没改回全量」。store 层若把每 tick 改回 recomputeMatches（O(N)），
+   * 长时 tail 会重新累积成 O(N²) —— 这里用 spy 把这条路径钉死。
+   */
+  function seedForGuard() {
+    const store = useLogStore.getState();
+    store.setLog([EV(0, 100, 'a'), EV(1, 200, 'ERR b')], ['a', 'ERR b'], {
+      fileName: 't.log', fileSize: 0, totalLines: 2, skipped: 0, timestampFormatId: null,
+    });
+    store.addFilter({ label: 'err', pattern: 'ERR', isRegex: true, caseSensitive: false, scope: 'raw' });
+    useLogStore.setState({ tail: { enabled: true, offsets: {}, newCount: 0 } });
+    return store;
+  }
+
+  it('纯追加 tick：走 appendMatches 增量，不触发全量 recomputeMatches', () => {
+    const store = seedForGuard();
+    const appendSpy = vi.spyOn(FilterEngine, 'appendMatches');
+    const fullSpy = vi.spyOn(useLogStore.getState(), 'recomputeMatches');
+    try {
+      store.appendTailEvents('/x.log', [EV(0, 300, 'ERR c')], ['ERR c'], 400, 0);
+      expect(appendSpy).toHaveBeenCalledTimes(1);
+      expect(fullSpy).not.toHaveBeenCalled();
+    } finally {
+      appendSpy.mockRestore();
+      fullSpy.mockRestore();
+    }
+  });
+
+  it('对照：非纯追加（时钟回拨）才回退全量（证明上面的断言不是空转）', async () => {
+    const store = seedForGuard();
+    const fullSpy = vi.spyOn(useLogStore.getState(), 'recomputeMatches');
+    try {
+      store.appendTailEvents('/x.log', [EV(0, 50, 'ERR z')], ['ERR z'], 250, 0);
+      await new Promise((r) => setTimeout(r, 260)); // 等 200ms 防抖 flush
+      expect(fullSpy).toHaveBeenCalled();
+    } finally {
+      fullSpy.mockRestore();
+    }
+  });
+});
+
 describe('自动发现关联键（store 集成）', () => {
   const traceRaws = [
     '2024-01-15 10:00:00.000 [nio-1] INFO  GET /api/orders traceId=4bf92f35 duration=42ms',
