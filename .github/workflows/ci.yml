@@ -68,8 +68,21 @@ jobs:
       - name: 单元测试（含覆盖门禁）
         run: npm run test:coverage
 
+      # 性能门禁（前端 tail 扩展性）：单独串行跑，避开文件并行带来的计时噪声。
+      # 守护 638f0b3「tail 长时 O(N²) 改造」：增量路径成本必须与基线规模无关。
+      # 同一批用例已被 npm test 覆盖一次，这里是低噪声复跑。
+      - name: 性能门禁（tail 扩展性）
+        run: npm run test:perf:fe
+
       - name: 构建
         run: npm run build
+
+      # E2E（真渲染 + wasm 加载路径）：jsdom 冒烟测不到 Canvas 2D 实际绘制、
+      # ReactFlow 真实布局与 wasm 实例化。放在构建之后，复用已安装依赖。
+      - name: 安装 Playwright 浏览器
+        run: npx playwright install --with-deps chromium
+      - name: E2E 冒烟（画布 + wasm 加载）
+        run: npm run test:e2e
 
   rust:
     name: Rust（engine + cli 单测）
@@ -100,3 +113,8 @@ jobs:
         run: cargo build -p loggraph-cli
       - name: 样本数据验收
         run: node scripts/verify-samples.mjs
+
+      # 性能门禁（引擎侧）：CLI 直扫吞吐红线。语料在临时目录自生成，不碰 perf-data/。
+      # 红线取本机 debug 基线（≈78 MB/s）的约 1/10，只拦数量级退化，避免 CI 抖动误红。
+      - name: 性能门禁（CLI 直扫吞吐）
+        run: npm run test:perf

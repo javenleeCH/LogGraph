@@ -20,6 +20,9 @@
     "test:wasm:cep": "node scripts/test-wasm-cep.mjs",
     "test:wasm:filter": "node scripts/test-wasm-filter-agg.mjs",
     "test:coverage": "vitest run --coverage",
+    "test:perf": "node scripts/perf-guard.mjs",
+    "test:perf:fe": "vitest run src/perf --no-file-parallelism",
+    "test:e2e": "playwright test",
     "test:wasm:all": "node scripts/test-wasm-regex.mjs && node scripts/test-wasm-cep.mjs && node scripts/test-wasm-filter-agg.mjs"
   },
   "dependencies": {
@@ -34,6 +37,7 @@
     "zustand": "^5.0.15"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@tauri-apps/cli": "^2.11.4",
     "@testing-library/jest-dom": "^7.0.1",
     "@testing-library/react": "^16.3.3",

@@ -41,3 +41,9 @@ perf-data/
 
 _t/
 coverage/
+
+# Playwright E2E 产物（截图 / trace / 报告）
+test-results/
+playwright-report/
+blob-report/
+.playwright/
